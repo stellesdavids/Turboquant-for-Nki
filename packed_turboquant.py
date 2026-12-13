@@ -1,18 +1,24 @@
-"""Optional NKI bit packing for the original TurboQuant for NKI repository.
+"""GpSimdE + DMA bit packing and unpacking for TurboQuant for NKI.
 
 Place this file next to turboquant.py, native_kernels.py and kernels.py.
-Use the original codebooks for the corresponding bit widths:
+Choose one mode and supply the original codebooks for its bit widths:
 
     from packed_turboquant import TurboQuantNKI
 
     codec = TurboQuantNKI(R, T4, C4, packing="K4V2", v_thresholds=T2, v_centroids=C2)
     codec = TurboQuantNKI(R, T3, C3, packing="K3V3")
     codec = TurboQuantNKI(R, T4, C4, packing="K4V3", v_thresholds=T3, v_centroids=C3)
+    codec = TurboQuantNKI(R, T4, C4, packing="K4V4")
     cache = codec.compress(K, V)
     K_hat, V_hat = codec.decompress(cache)
 
-Omit packing to use the original byte-per-index path. Run this file in a
-Neuron environment to check all packed modes against the original codec.
+Omit packing to use the original byte-per-index path. Packed modes retain
+the original LSB-first layout. GpSimdE performs integer field arithmetic
+and generates DMA descriptors (SWDGE) for byte transfers in both directions.
+The surrounding quantizer, rotation and reconstruction use their usual engines.
+
+Run python packed_turboquant.py in a Neuron environment to check all four
+modes against the original codec. Add --trace to save packed kernel traces.
 """
 import hashlib
 from dataclasses import dataclass
@@ -32,7 +38,7 @@ from nki.framework.compiled import CompileKernel
 from nki.runtime import SpikeModel
 
 
-_MODES = {"K4V2": (4, 2), "K3V3": (3, 3), "K4V3": (4, 3)}
+_MODES = {"K4V2": (4, 2), "K3V3": (3, 3), "K4V3": (4, 3), "K4V4": (4, 4)}
 _normalize = kernels.normalize.func
 _rotate = kernels.rotate.func
 _restore = kernels.restore_scale.func
@@ -62,63 +68,97 @@ class PackedKVCache:
         return self.k_codes.nbytes + self.v_codes.nbytes + self.scales.nbytes
 
 
-def _pack_pairs(indices, field_bits):
-    """Join adjacent fields in SBUF, with the earlier field in the low bits."""
-    width = indices.shape[1]
-    pairs = width // 2
-    even = indices.ap(pattern=[[width, 128], [2, pairs]], offset=0)
-    odd = indices.ap(pattern=[[width, 128], [2, pairs]], offset=1)
-    shifted = nl.ndarray((128, pairs), dtype=nl.int32, buffer=nl.sbuf)
-    joined = nl.ndarray((128, pairs), dtype=nl.int32, buffer=nl.sbuf)
-    ni.tensor_scalar(dst=shifted, data=odd, op0=nl.left_shift, operand0=field_bits,
-                     engine=ni.engine.vector)
-    ni.tensor_tensor(dst=joined, data1=even, data2=shifted, op=nl.bitwise_or,
-                     engine=ni.engine.vector)
+def _times_pow2(data, exponent):
+    """Use matching INT32 SBUF tiles for native GpSimdE arithmetic."""
+    factor = nl.ndarray(data.shape, dtype=nl.int32, buffer=nl.sbuf)
+    result = nl.ndarray(data.shape, dtype=nl.int32, buffer=nl.sbuf)
+    ni.memset(dst=factor, value=2**exponent, engine=ni.engine.gpsimd)
+    ni.tensor_tensor(dst=result, data1=data, data2=factor, op=nl.multiply,
+                     engine=ni.engine.gpsimd)
+    return result
+
+
+def _pack_pairs(fields, field_bits):
+    """Join adjacent bounded fields as low + high * 2**field_bits."""
+    width = fields.shape[1]
+    groups = width // 2
+    low = fields.ap(pattern=[[width, 128], [2, groups]], offset=0)
+    high = fields.ap(pattern=[[width, 128], [2, groups]], offset=1)
+    upper = _times_pow2(high, field_bits)
+    joined = nl.ndarray((128, groups), dtype=nl.int32, buffer=nl.sbuf)
+    ni.tensor_tensor(dst=joined, data1=low, data2=upper, op=nl.add,
+                     engine=ni.engine.gpsimd)
     return joined
 
 
+def _payload_views(words, codes):
+    """Map byte 4*g+j in SBUF to byte kept*g+j in HBM, or vice versa."""
+    groups = words.shape[1]
+    row_bytes = codes.shape[1]
+    kept = row_bytes // groups  # One byte for 2/4 bits, three for 3 bits.
+    sbuf = words.ap(pattern=[[4 * groups, 128], [4, groups], [1, kept]], dtype=nl.uint8)
+    hbm = codes.ap(pattern=[[row_bytes, 128], [kept, groups], [1, kept]])
+    return sbuf, hbm
+
+
 def pack_codes(indices, bits):
-    """Pack 128 indices per row into 16 * bits bytes, LSB first."""
+    """Pack the 128 bounded INT32 indices per row returned by search()."""
     codes = nl.ndarray((128, 16 * bits), dtype=nl.uint8, buffer=nl.shared_hbm)
     pairs = _pack_pairs(indices, bits)
     if bits == 4:
-        # Two nibbles per byte.
-        ni.dma_copy(dst=codes, src=pairs, dge_mode=ni.dge_mode.swdge)
+        words = pairs
     elif bits == 2:
-        quads = _pack_pairs(pairs, 4)
-        ni.dma_copy(dst=codes, src=quads, dge_mode=ni.dge_mode.swdge)
+        words = _pack_pairs(pairs, 4)
     else:
-        # Eight 3-bit fields form a 24-bit word. Skip its unused high byte.
+        # Eight 3-bit fields form one 24-bit word.
         quads = _pack_pairs(pairs, 6)
         words = _pack_pairs(quads, 12)
-        payload = words.ap(pattern=[[64, 128], [4, 16], [1, 3]], dtype=nl.uint8)
-        dst = codes.ap(pattern=[[48, 128], [3, 16], [1, 3]])
-        ni.dma_copy(dst=dst, src=payload, dge_mode=ni.dge_mode.swdge)
+    src, dst = _payload_views(words, codes)
+    ni.dma_copy(dst=dst, src=src, dge_mode=ni.dge_mode.swdge)
     return codes
 
 
-def unpack_codes(codes, bits):
-    """Expand the packed HBM payload directly into SBUF for centroid lookup."""
-    if bits == 3:
-        # Restore the three low bytes of each little-endian 24-bit group.
-        words = nl.ndarray((128, 16), dtype=nl.uint32, buffer=nl.sbuf)
-        ni.memset(dst=words, value=0, engine=ni.engine.gpsimd)
-        payload = words.ap(pattern=[[64, 128], [4, 16], [1, 3]], dtype=nl.uint8)
-        src = codes.ap(pattern=[[48, 128], [3, 16], [1, 3]])
-        ni.dma_copy(dst=payload, src=src, dge_mode=ni.dge_mode.swdge)
-    else:
-        words = nl.ndarray((128, 16 * bits), dtype=nl.uint32, buffer=nl.sbuf)
-        ni.dma_copy(dst=words, src=codes, dge_mode=ni.dge_mode.swdge)
-
-    indices = nl.ndarray((128, 128), dtype=nl.uint32, buffer=nl.sbuf)
+def _unpack_pairs(words, field_bits):
+    """Invert _pack_pairs using byte-addressed DMA and INT32 arithmetic."""
     groups = words.shape[1]
-    fields = 128 // groups
-    for lane in nl.static_range(fields):
-        dst = indices.ap(pattern=[[128, 128], [fields, groups]], offset=lane)
-        ni.tensor_scalar(dst=dst, data=words, op0=nl.right_shift, operand0=lane * bits,
-                         op1=nl.bitwise_and, operand1=2**bits - 1,
-                         engine=ni.engine.vector)
-    return indices
+    n = (field_bits + 7) // 8
+    # Align the boundary between the fields at byte n. For 12-bit fields
+    # the largest aligned word is (2**24 - 1) * 16, safely below 2**31.
+    aligned = _times_pow2(words, 8 * n - field_bits)
+    fields = nl.ndarray((128, 2 * groups), dtype=nl.int32, buffer=nl.sbuf)
+    ni.memset(dst=fields, value=0, engine=ni.engine.gpsimd)
+    # SWDGE generates byte addresses 4*g+n+j -> 8*g+4+j for 0 <= j < n.
+    # The odd lanes receive the high fields, zero-extended by the memset.
+    src = aligned.ap(pattern=[[4 * groups, 128], [4, groups], [1, n]],
+                     offset=n, dtype=nl.uint8)
+    dst = fields.ap(pattern=[[8 * groups, 128], [8, groups], [1, n]],
+                    offset=4, dtype=nl.uint8)
+    ni.dma_copy(dst=dst, src=src, dge_mode=ni.dge_mode.swdge)
+    high = fields.ap(pattern=[[2 * groups, 128], [2, groups]], offset=1)
+    low = fields.ap(pattern=[[2 * groups, 128], [2, groups]], offset=0)
+    upper = _times_pow2(high, field_bits)
+    ni.tensor_tensor(dst=low, data1=words, data2=upper, op=nl.subtract,
+                     engine=ni.engine.gpsimd)
+    return fields
+
+
+def unpack_codes(codes, bits):
+    """Restore uint32 lookup indices in SBUF from a packed HBM tile."""
+    groups = 16 if bits == 3 else 16 * bits
+    words = nl.ndarray((128, groups), dtype=nl.int32, buffer=nl.sbuf)
+    ni.memset(dst=words, value=0, engine=ni.engine.gpsimd)
+    dst, src = _payload_views(words, codes)
+    ni.dma_copy(dst=dst, src=src, dge_mode=ni.dge_mode.swdge)
+    if bits == 3:
+        quads = _unpack_pairs(words, 12)
+        pairs = _unpack_pairs(quads, 6)
+        indices = _unpack_pairs(pairs, 3)
+    elif bits == 2:
+        pairs = _unpack_pairs(words, 4)
+        indices = _unpack_pairs(pairs, 2)
+    else:
+        indices = _unpack_pairs(words, 4)
+    return indices.ap(pattern=[[128, 128], [1, 128]], dtype=nl.uint32)
 
 
 @nki.jit
@@ -158,7 +198,7 @@ class TurboQuantNKI(_original.TurboQuantNKI):
             return
 
         if packing not in _MODES:
-            raise ValueError("packing must be K4V2, K3V3, K4V3 or None")
+            raise ValueError(f"packing must be one of {', '.join(_MODES)} or None")
         k_bits, v_bits = _MODES[packing]
         if np.shape(centroids) != (2**k_bits,):
             raise ValueError(f"{packing} requires {2**k_bits} K centroids")
@@ -304,7 +344,7 @@ class TurboQuantNKI(_original.TurboQuantNKI):
         return restored[0], restored[1]
 
 
-def _self_test():
+def _self_test(trace=False):
     """Exercise the actual NKI kernels and use NumPy only as the test oracle."""
     rng = np.random.default_rng(804)
     k, v = rng.standard_normal((2, 128, 1, 128)).astype(np.float32)
@@ -324,7 +364,7 @@ def _self_test():
         options = {}
         if kb != vb:
             options = dict(v_thresholds=books[vb][0], v_centroids=books[vb][1])
-        codec = TurboQuantNKI(rotation, *books[kb], packing=mode, **options)
+        codec = TurboQuantNKI(rotation, *books[kb], packing=mode, trace=trace, **options)
         cache = codec.compress(k, v)
         reconstructed = codec.decompress(cache)
         for kind, bits in enumerate((kb, vb)):
@@ -335,8 +375,14 @@ def _self_test():
             np.testing.assert_array_equal(cache.scales[kind], raw.scales[kind])
             np.testing.assert_array_equal(reconstructed[kind], expected[kind])
         print(f"{mode} passed ({cache.nbytes // 128} bytes per token per KV head)")
+        if trace:
+            print(f"  Kernel trace directory: {codec.artifacts}")
         del codec
 
 
 if __name__ == "__main__":
-    _self_test()
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Compare packed NKI modes against the original codec.")
+    parser.add_argument("--trace", action="store_true", help="Save Neuron traces for packed kernels")
+    _self_test(trace=parser.parse_args().trace)
